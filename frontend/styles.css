@@ -308,6 +308,191 @@ textarea:focus {
   color: var(--muted);
 }
 
+.badges {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-end;
+}
+
+.badge.sold-out {
+  background: #f3e3e0;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.ticket-pill.sold-out {
+  background: #f3f2ef;
+  color: var(--muted);
+  text-decoration: line-through;
+  opacity: 0.7;
+}
+
+button:disabled,
+select:disabled,
+input:disabled,
+.primary-btn:disabled,
+.secondary-btn:disabled,
+.danger-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  filter: grayscale(0.3);
+}
+
+.ticket-stock-list {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.ticket-stock-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-alt);
+  transition: all 0.25s ease;
+}
+
+.ticket-stock-item.sold-out {
+  background: #f6f4f1;
+  border-color: #e4e1dc;
+  opacity: 0.6;
+}
+
+.ticket-stock-item.sold-out .ticket-stock-name {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.ticket-stock-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ticket-stock-name {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ticket-stock-price {
+  color: var(--primary-dark);
+  font-size: 14px;
+}
+
+.ticket-stock-count {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.stock-label {
+  color: var(--muted);
+}
+
+.stock-num {
+  font-size: 18px;
+  color: var(--primary-dark);
+  font-weight: 700;
+  min-width: 28px;
+  text-align: right;
+}
+
+.stock-num.low {
+  color: var(--warning);
+}
+
+.stock-num.sold-out {
+  color: var(--accent);
+  font-size: 14px;
+}
+
+.stock-total {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.sold-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 8px;
+  background: var(--accent);
+  color: #fff;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.field-hint {
+  display: block;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.field-hint.error {
+  color: var(--accent);
+}
+
+.error-banner {
+  padding: 10px 12px;
+  background: #fcf1ef;
+  border: 1px solid #f1d5cf;
+  border-radius: 6px;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.refresh-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.refresh-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--primary);
+  box-shadow: 0 0 0 0 rgba(31, 111, 91, 0.5);
+  animation: pulse 2s infinite;
+}
+
+@keyframes pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(31, 111, 91, 0.5);
+  }
+  70% {
+    box-shadow: 0 0 0 8px rgba(31, 111, 91, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(31, 111, 91, 0);
+  }
+}
+
+.ticket-stock-item.flash {
+  animation: flashHighlight 0.6s ease 2;
+}
+
+@keyframes flashHighlight {
+  0%, 100% {
+    background: var(--surface-alt);
+    border-color: var(--line);
+  }
+  50% {
+    background: #fef1ee;
+    border-color: #f3b6ac;
+  }
+}
+
 .ticket-meter {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

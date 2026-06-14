@@ -7,6 +7,28 @@ const PORT = Number(process.env.PORT || 4182);
 const DATA_FILE = path.join(__dirname, 'data', 'store.json');
 const FRONTEND_DIR = path.join(__dirname, '..', 'frontend');
 
+let orderLock = Promise.resolve();
+function acquireOrderLock() {
+  let release;
+  const nextLock = new Promise(resolve => {
+    release = resolve;
+  });
+  const prevLock = orderLock;
+  orderLock = orderLock.then(() => nextLock);
+  return prevLock.then(() => release);
+}
+
+const ticketLocks = new Map();
+function acquireTicketLock(ticketTypeId) {
+  let release;
+  const nextLock = new Promise(resolve => {
+    release = resolve;
+  });
+  const prevLock = ticketLocks.get(ticketTypeId) || Promise.resolve();
+  ticketLocks.set(ticketTypeId, prevLock.then(() => nextLock));
+  return prevLock.then(() => release);
+}
+
 const defaultStore = {
   venues: [
     { id: 'ven-blackbox', name: '黑盒剧场', type: '剧场', capacity: 120, baseRent: 1800, manager: '周启明' },
@@ -128,6 +150,12 @@ function buildPerformanceView(store, performance) {
   const revenue = orders
     .filter(item => item.status === 'paid')
     .reduce((sum, item) => sum + item.amount, 0);
+  const ticketTypesWithRemaining = performance.ticketTypes.map(item => ({
+    ...item,
+    remaining: Math.max(0, item.total - item.sold),
+    soldOut: item.total - item.sold <= 0
+  }));
+  const allSoldOut = ticketTypesWithRemaining.every(item => item.soldOut);
 
   return {
     ...performance,
@@ -138,6 +166,8 @@ function buildPerformanceView(store, performance) {
     checkedInTotal,
     revenue,
     remaining: Math.max(0, ticketTotal - soldTotal),
+    allSoldOut,
+    ticketTypes: ticketTypesWithRemaining,
     orders,
     settlement
   };
@@ -236,26 +266,92 @@ function createPerformance(store, payload) {
   return buildPerformanceView(store, performance);
 }
 
-function createOrder(store, payload) {
+function buildStockSnapshot(store, performance) {
+  return {
+    performanceId: performance.id,
+    remaining: Math.max(0,
+      performance.ticketTypes.reduce((sum, item) => sum + item.total, 0)
+      - performance.ticketTypes.reduce((sum, item) => sum + item.sold, 0)
+    ),
+    ticketTypes: performance.ticketTypes.map(item => ({
+      id: item.id,
+      name: item.name,
+      total: item.total,
+      sold: item.sold,
+      remaining: Math.max(0, item.total - item.sold),
+      soldOut: item.total - item.sold <= 0
+    }))
+  };
+}
+
+function createOrderAtomic(payload) {
   requireFields(payload, ['performanceId', 'ticketTypeId', 'buyerName', 'buyerPhone', 'channel', 'quantity']);
+  const store = readStore();
   const performance = store.performances.find(item => item.id === payload.performanceId);
   if (!performance) {
-    throw new Error('场次不存在');
+    throw { code: 'PERFORMANCE_NOT_FOUND', message: '场次不存在' };
   }
   if (!['planned', 'selling', 'locked'].includes(performance.status)) {
-    throw new Error('当前场次不能售票');
+    throw {
+      code: 'PERFORMANCE_CLOSED',
+      message: `当前场次状态为「${statusLabels[performance.status] || performance.status}」，不能售票`,
+      details: { snapshot: buildStockSnapshot(store, performance) }
+    };
   }
   const ticketType = performance.ticketTypes.find(item => item.id === payload.ticketTypeId);
   if (!ticketType) {
-    throw new Error('票种不存在');
+    throw {
+      code: 'TICKET_TYPE_NOT_FOUND',
+      message: '票种不存在',
+      details: { snapshot: buildStockSnapshot(store, performance) }
+    };
   }
   const quantity = Math.max(1, Math.floor(asNumber(payload.quantity, 1)));
-  const available = ticketType.total - ticketType.sold;
+  const available = Math.max(0, ticketType.total - ticketType.sold);
+
+  if (available <= 0) {
+    throw {
+      code: 'TICKET_SOLD_OUT',
+      message: `「${ticketType.name}」已售罄`,
+      details: {
+        ticketTypeId: ticketType.id,
+        ticketTypeName: ticketType.name,
+        available: 0,
+        requested: quantity,
+        snapshot: buildStockSnapshot(store, performance)
+      }
+    };
+  }
   if (quantity > available) {
-    throw new Error(`余票不足，当前剩余 ${available} 张`);
+    throw {
+      code: 'INSUFFICIENT_STOCK',
+      message: `「${ticketType.name}」余票不足，剩余 ${available} 张，需要 ${quantity} 张`,
+      details: {
+        ticketTypeId: ticketType.id,
+        ticketTypeName: ticketType.name,
+        available,
+        requested: quantity,
+        snapshot: buildStockSnapshot(store, performance)
+      }
+    };
   }
 
-  ticketType.sold += quantity;
+  const expectedSold = ticketType.sold + quantity;
+  if (expectedSold > ticketType.total) {
+    throw {
+      code: 'INSUFFICIENT_STOCK',
+      message: `「${ticketType.name}」余票不足，剩余 ${available} 张，需要 ${quantity} 张`,
+      details: {
+        ticketTypeId: ticketType.id,
+        ticketTypeName: ticketType.name,
+        available,
+        requested: quantity,
+        snapshot: buildStockSnapshot(store, performance)
+      }
+    };
+  }
+
+  ticketType.sold = expectedSold;
   if (performance.status === 'planned') {
     performance.status = 'selling';
   }
@@ -276,7 +372,41 @@ function createOrder(store, payload) {
     createdAt: new Date().toISOString()
   };
   store.orders.push(order);
-  return order;
+  writeStore(store);
+
+  const verifyStore = readStore();
+  const verifyPerformance = verifyStore.performances.find(item => item.id === performance.id);
+  const verifyTicketType = verifyPerformance?.ticketTypes.find(item => item.id === ticketType.id);
+  if (!verifyTicketType || verifyTicketType.sold !== expectedSold || verifyTicketType.sold > verifyTicketType.total) {
+    const recoveredStore = readStore();
+    const recoveredPerformance = recoveredStore.performances.find(item => item.id === performance.id);
+    const recoveredTicket = recoveredPerformance?.ticketTypes.find(item => item.id === ticketType.id);
+    if (recoveredTicket && recoveredTicket.sold === expectedSold) {
+      return { order, performance: buildPerformanceView(recoveredStore, recoveredPerformance) };
+    }
+    throw {
+      code: 'STOCK_RACE_CONFLICT',
+      message: '库存校验冲突，请稍后重试',
+      details: {
+        ticketTypeId: ticketType.id,
+        ticketTypeName: ticketType.name,
+        snapshot: buildStockSnapshot(verifyStore, verifyPerformance || performance)
+      }
+    };
+  }
+
+  return { order, performance: buildPerformanceView(verifyStore, verifyPerformance) };
+}
+
+async function createOrder(payload) {
+  requireFields(payload, ['performanceId', 'ticketTypeId', 'buyerName', 'buyerPhone', 'channel', 'quantity']);
+  const ticketTypeId = String(payload.ticketTypeId || '');
+  const ticketRelease = await acquireTicketLock(ticketTypeId);
+  try {
+    return createOrderAtomic(payload);
+  } finally {
+    ticketRelease();
+  }
 }
 
 function checkInOrder(store, orderId, payload) {
@@ -397,6 +527,17 @@ async function handleApi(req, res) {
       return;
     }
 
+    const performanceDetailMatch = url.pathname.match(/^\/api\/performances\/([^/]+)$/);
+    if (req.method === 'GET' && performanceDetailMatch) {
+      const performance = store.performances.find(item => item.id === performanceDetailMatch[1]);
+      if (!performance) {
+        sendError(res, 404, '场次不存在');
+        return;
+      }
+      sendJson(res, 200, buildPerformanceView(store, performance));
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/performances') {
       const payload = await readBody(req);
       const performance = createPerformance(store, payload);
@@ -416,9 +557,13 @@ async function handleApi(req, res) {
 
     if (req.method === 'POST' && url.pathname === '/api/orders') {
       const payload = await readBody(req);
-      const order = createOrder(store, payload);
-      writeStore(store);
-      sendJson(res, 201, order);
+      const release = await acquireOrderLock();
+      try {
+        const result = await createOrder(payload);
+        sendJson(res, 201, result);
+      } finally {
+        release();
+      }
       return;
     }
 
@@ -442,6 +587,18 @@ async function handleApi(req, res) {
 
     sendError(res, 404, '接口不存在');
   } catch (error) {
+    if (error && error.code && error.message) {
+      const statusCode =
+        error.code === 'PERFORMANCE_NOT_FOUND' || error.code === 'TICKET_TYPE_NOT_FOUND' ? 404 :
+        error.code === 'PERFORMANCE_CLOSED' ? 409 :
+        error.code === 'STOCK_RACE_CONFLICT' ? 409 : 400;
+      sendJson(res, statusCode, {
+        error: error.message,
+        code: error.code,
+        details: error.details || null
+      });
+      return;
+    }
     sendError(res, 400, error.message);
   }
 }

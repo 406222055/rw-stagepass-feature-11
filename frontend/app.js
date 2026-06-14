@@ -1,7 +1,9 @@
 const state = {
   dashboard: null,
   statusFilter: 'all',
-  pendingAction: null
+  pendingAction: null,
+  sellDialog: null,
+  pollingTimer: null
 };
 
 const money = new Intl.NumberFormat('zh-CN', {
@@ -36,9 +38,76 @@ async function request(path, options = {}) {
   });
   const data = await response.json();
   if (!response.ok) {
-    throw new Error(data.error || '请求失败');
+    const err = new Error(data.error || '请求失败');
+    err.code = data.code || null;
+    err.details = data.details || null;
+    throw err;
   }
   return data;
+}
+
+function applyStockSnapshot(performanceId, snapshot) {
+  if (!state.dashboard || !snapshot) return;
+  const idx = state.dashboard.performances.findIndex(p => p.id === performanceId);
+  if (idx < 0) return;
+  const perf = state.dashboard.performances[idx];
+  if (snapshot.ticketTypes && Array.isArray(snapshot.ticketTypes)) {
+    const ticketMap = new Map(snapshot.ticketTypes.map(t => [t.id, t]));
+    perf.ticketTypes = (perf.ticketTypes || []).map(orig => {
+      const snap = ticketMap.get(orig.id);
+      if (!snap) return orig;
+      return {
+        ...orig,
+        sold: snap.sold,
+        remaining: snap.remaining,
+        soldOut: snap.soldOut
+      };
+    });
+    perf.soldTotal = perf.ticketTypes.reduce((s, t) => s + t.sold, 0);
+    perf.remaining = Math.max(0, perf.ticketTotal - perf.soldTotal);
+    perf.allSoldOut = perf.ticketTypes.every(t => t.remaining <= 0);
+  }
+  if (typeof snapshot.remaining === 'number') {
+    perf.remaining = snapshot.remaining;
+  }
+  state.dashboard.activePerformances = state.dashboard.performances
+    .filter(item => !['cancelled', 'settled'].includes(item.status))
+    .sort((a, b) => String(a.startAt).localeCompare(String(b.startAt)));
+}
+
+async function refreshPerformanceDetail(performanceId) {
+  try {
+    const performance = await request(`/api/performances/${performanceId}`);
+    if (state.dashboard) {
+      const idx = state.dashboard.performances.findIndex(p => p.id === performanceId);
+      if (idx >= 0) {
+        state.dashboard.performances[idx] = performance;
+        state.dashboard.activePerformances = state.dashboard.performances
+          .filter(item => !['cancelled', 'settled'].includes(item.status))
+          .sort((a, b) => String(a.startAt).localeCompare(String(b.startAt)));
+        const perfOrderIds = new Set(state.dashboard.orders
+          .filter(o => o.performanceId === performanceId)
+          .map(o => o.id));
+        state.dashboard.orders = state.dashboard.orders.filter(o => !perfOrderIds.has(o.id));
+        const perfWithLabels = performance.orders ? performance.orders.map(order => ({
+          ...order,
+          performanceTitle: performance.title,
+          ticketTypeName: performance.ticketTypes?.find(t => t.id === order.ticketTypeId)?.name || ''
+        })) : [];
+        state.dashboard.orders = [...perfWithLabels, ...state.dashboard.orders];
+        state.dashboard.orders.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+        state.dashboard.stats = {
+          totalPerformances: state.dashboard.performances.length,
+          selling: state.dashboard.performances.filter(item => item.status === 'selling').length,
+          revenue: state.dashboard.performances.reduce((sum, item) => sum + item.revenue, 0),
+          pendingCheckin: state.dashboard.performances.reduce((sum, item) => sum + Math.max(0, item.soldTotal - item.checkedInTotal), 0)
+        };
+      }
+    }
+    return performance;
+  } catch (e) {
+    return null;
+  }
 }
 
 function formatDateTime(value) {
@@ -104,8 +173,12 @@ function renderPerformances() {
     return;
   }
 
-  elements.performanceList.innerHTML = performances.map(item => `
-    <article class="performance-card">
+  elements.performanceList.innerHTML = performances.map(item => {
+    const allSoldOut = typeof item.allSoldOut === 'boolean'
+      ? item.allSoldOut
+      : item.ticketTypes.every(t => (t.remaining ?? (t.total - t.sold)) <= 0);
+    return `
+    <article class="performance-card" data-performance-id="${item.id}">
       <div class="card-head">
         <div>
           <h3>${escapeHtml(item.title)}</h3>
@@ -114,7 +187,10 @@ function renderPerformances() {
             ${escapeHtml(item.organizer)} · ${escapeHtml(item.contactName)} ${escapeHtml(item.contactPhone)}
           </p>
         </div>
-        <span class="badge ${getBadgeClass(item.status)}">${escapeHtml(item.statusLabel)}</span>
+        <div class="badges">
+          ${allSoldOut && item.status !== 'finished' && item.status !== 'cancelled' && item.status !== 'settled' ? '<span class="badge sold-out">售罄</span>' : ''}
+          <span class="badge ${getBadgeClass(item.status)}">${escapeHtml(item.statusLabel)}</span>
+        </div>
       </div>
       <div class="ticket-meter">
         <span>票量<strong>${item.ticketTotal}</strong></span>
@@ -123,18 +199,20 @@ function renderPerformances() {
         <span>票房<strong>${money.format(item.revenue)}</strong></span>
       </div>
       <div class="ticket-list">
-        ${item.ticketTypes.map(ticket => `
-          <span class="ticket-pill">${escapeHtml(ticket.name)} ${money.format(ticket.price)} · ${ticket.sold}/${ticket.total}</span>
-        `).join('')}
+        ${item.ticketTypes.map(ticket => {
+          const remain = typeof ticket.remaining === 'number' ? ticket.remaining : Math.max(0, ticket.total - ticket.sold);
+          const soldOut = typeof ticket.soldOut === 'boolean' ? ticket.soldOut : remain <= 0;
+          return `<span class="ticket-pill ${soldOut ? 'sold-out' : ''}">${escapeHtml(ticket.name)} ${money.format(ticket.price)} · ${ticket.sold}/${ticket.total}${soldOut ? ' · 售罄' : ''}</span>`;
+        }).join('')}
       </div>
       <div class="card-actions">
-        <button class="primary-btn" data-action="sell" data-id="${item.id}">售票</button>
+        <button class="primary-btn" data-action="sell" data-id="${item.id}" ${allSoldOut ? 'disabled' : ''}>售票</button>
         <button class="secondary-btn" data-action="finish" data-id="${item.id}">结束</button>
         <button class="secondary-btn" data-action="settle" data-id="${item.id}">结算</button>
         <button class="danger-btn" data-action="cancel" data-id="${item.id}">取消</button>
       </div>
     </article>
-  `).join('');
+  `}).join('');
 }
 
 function renderOrders() {
@@ -216,50 +294,78 @@ function findOrder(id) {
   return state.dashboard.orders.find(item => item.id === id);
 }
 
-function openSellDialog(performance) {
+function openSellDialog(initialPerformance) {
+  const performanceId = initialPerformance.id;
+  state.sellDialog = {
+    performanceId,
+    performance: initialPerformance,
+    errorMessage: null,
+    refreshTimer: null
+  };
+
   state.pendingAction = async () => {
     const formData = new FormData(elements.actionForm);
-    await request('/api/orders', {
+    const payload = Object.fromEntries(formData.entries());
+    const result = await request('/api/orders', {
       method: 'POST',
-      body: JSON.stringify(Object.fromEntries(formData.entries()))
+      body: JSON.stringify(payload)
     });
+    if (state.dashboard && result.performance) {
+      const idx = state.dashboard.performances.findIndex(p => p.id === performanceId);
+      if (idx >= 0) {
+        state.dashboard.performances[idx] = result.performance;
+      }
+    }
+    if (result.order) {
+      const perf = findPerformance(performanceId);
+      const newOrder = {
+        ...result.order,
+        performanceTitle: perf?.title || '',
+        ticketTypeName: perf?.ticketTypes?.find(t => t.id === result.order.ticketTypeId)?.name || ''
+      };
+      state.dashboard.orders = [newOrder, ...state.dashboard.orders];
+      state.dashboard.orders.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    }
+    state.dashboard.stats = {
+      totalPerformances: state.dashboard.performances.length,
+      selling: state.dashboard.performances.filter(item => item.status === 'selling').length,
+      revenue: state.dashboard.performances.reduce((sum, item) => sum + item.revenue, 0),
+      pendingCheckin: state.dashboard.performances.reduce((sum, item) => sum + Math.max(0, item.soldTotal - item.checkedInTotal), 0)
+    };
+    renderPerformances();
+    renderStats();
+    renderOrders();
+    return result;
   };
-  elements.dialogTitle.textContent = '登记售票';
-  elements.dialogBody.innerHTML = `
-    <div class="dialog-fields">
-      <input type="hidden" name="performanceId" value="${performance.id}" />
-      <label>
-        票种
-        <select name="ticketTypeId">
-          ${performance.ticketTypes.map(ticket => {
-            const remain = ticket.total - ticket.sold;
-            return `<option value="${ticket.id}" ${remain <= 0 ? 'disabled' : ''}>${escapeHtml(ticket.name)} · ${money.format(ticket.price)} · 余 ${remain}</option>`;
-          }).join('')}
-        </select>
-      </label>
-      <label>
-        购票人
-        <input name="buyerName" required placeholder="姓名" />
-      </label>
-      <label>
-        联系电话
-        <input name="buyerPhone" required placeholder="手机号" />
-      </label>
-      <label>
-        数量
-        <input name="quantity" type="number" min="1" step="1" value="1" required />
-      </label>
-      <label>
-        渠道
-        <select name="channel">
-          <option>现场</option>
-          <option>小程序</option>
-          <option>合作方</option>
-          <option>电话预留</option>
-        </select>
-      </label>
-    </div>
-  `;
+
+  async function pollRefresh() {
+    if (!state.sellDialog || state.sellDialog.performanceId !== performanceId) return;
+    const fresh = await refreshPerformanceDetail(performanceId);
+    if (fresh && state.sellDialog && state.sellDialog.performanceId === performanceId) {
+      state.sellDialog.performance = fresh;
+      try {
+        renderSellDialog(fresh);
+        renderPerformances();
+        renderStats();
+        renderOrders();
+      } catch (e) {}
+    }
+  }
+
+  renderSellDialog(initialPerformance);
+  state.sellDialog.refreshTimer = setInterval(pollRefresh, 1500);
+
+  const originalClose = elements.actionDialog.close.bind(elements.actionDialog);
+  elements.actionDialog.close = function() {
+    if (state.sellDialog && state.sellDialog.refreshTimer) {
+      clearInterval(state.sellDialog.refreshTimer);
+      state.sellDialog.refreshTimer = null;
+    }
+    state.sellDialog = null;
+    elements.actionDialog.close = originalClose;
+    return originalClose();
+  };
+
   elements.actionDialog.showModal();
 }
 
@@ -350,11 +456,197 @@ async function handleDialogSubmit(event) {
   try {
     await state.pendingAction();
     state.pendingAction = null;
+    if (state.sellDialog && state.sellDialog.refreshTimer) {
+      clearInterval(state.sellDialog.refreshTimer);
+      state.sellDialog.refreshTimer = null;
+    }
+    state.sellDialog = null;
     elements.actionDialog.close();
     await loadDashboard();
   } catch (error) {
-    elements.dialogTitle.textContent = error.message;
+    if ((error.code === 'INSUFFICIENT_STOCK' || error.code === 'TICKET_SOLD_OUT' || error.code === 'STOCK_RACE_CONFLICT') && state.sellDialog) {
+      state.sellDialog.errorMessage = error.message;
+      let perf = state.sellDialog.performance;
+      const snapshot = error.details?.snapshot;
+      if (snapshot) {
+        applyStockSnapshot(state.sellDialog.performanceId, snapshot);
+        const idx = state.dashboard.performances.findIndex(p => p.id === state.sellDialog.performanceId);
+        if (idx >= 0) {
+          perf = state.dashboard.performances[idx];
+          state.sellDialog.performance = perf;
+        }
+        renderPerformances();
+        renderStats();
+        renderOrders();
+      } else {
+        const fresh = await refreshPerformanceDetail(state.sellDialog.performanceId);
+        if (fresh) {
+          state.sellDialog.performance = fresh;
+          perf = fresh;
+          renderPerformances();
+          renderStats();
+          renderOrders();
+        }
+      }
+      if (perf) {
+        renderSellDialog(perf);
+      }
+      if (error.details) {
+        const item = document.querySelector(`.ticket-stock-item[data-ticket-id="${error.details.ticketTypeId}"]`);
+        if (item) {
+          item.classList.add('flash');
+          setTimeout(() => item.classList.remove('flash'), 1500);
+        }
+      }
+    } else {
+      const banner = document.querySelector('.error-banner');
+      if (banner) {
+        banner.textContent = error.message;
+      } else {
+        alert(error.message);
+      }
+    }
   }
+}
+
+function startGlobalPolling() {
+  if (state.pollingTimer) return;
+  state.pollingTimer = setInterval(async () => {
+    if (!state.dashboard || document.visibilityState !== 'visible') return;
+    try {
+      await loadDashboard();
+    } catch (e) {}
+  }, 10000);
+}
+
+function renderSellDialog(perf) {
+  if (!state.sellDialog) return;
+  const ticketTypes = perf.ticketTypes.map(ticket => {
+    const remain = typeof ticket.remaining === 'number' ? ticket.remaining : Math.max(0, ticket.total - ticket.sold);
+    const soldOut = typeof ticket.soldOut === 'boolean' ? ticket.soldOut : remain <= 0;
+    return { ...ticket, remain, soldOut };
+  });
+  const hasAvailable = ticketTypes.some(t => !t.soldOut);
+  const formDataSnapshot = {};
+  const form = elements.actionForm;
+  if (form) {
+    ['buyerName', 'buyerPhone', 'channel', 'ticketTypeId', 'quantity'].forEach(name => {
+      const field = form.elements[name];
+      if (field) formDataSnapshot[name] = field.value;
+    });
+  }
+
+  elements.dialogBody.innerHTML = `
+    <div class="dialog-fields">
+      <input type="hidden" name="performanceId" value="${perf.id}" />
+      <div class="ticket-stock-list">
+        ${ticketTypes.map(ticket => `
+          <div class="ticket-stock-item ${ticket.soldOut ? 'sold-out' : ''}" data-ticket-id="${ticket.id}">
+            <div class="ticket-stock-info">
+              <span class="ticket-stock-name">${escapeHtml(ticket.name)}</span>
+              <span class="ticket-stock-price">${money.format(ticket.price)}</span>
+            </div>
+            <div class="ticket-stock-count">
+              <span class="stock-label">剩余</span>
+              <strong class="stock-num ${ticket.soldOut ? 'sold-out' : ticket.remain <= 5 ? 'low' : ''}">${ticket.remain}</strong>
+              <span class="stock-total">/ ${ticket.total}</span>
+              ${ticket.soldOut ? '<span class="sold-tag">售罄</span>' : ''}
+            </div>
+          </div>
+        `).join('')}
+      </div>
+      <label>
+        票种
+        <select name="ticketTypeId" id="sellTicketType" required ${!hasAvailable ? 'disabled' : ''}>
+          ${ticketTypes.map(ticket => `
+            <option value="${ticket.id}" data-remain="${ticket.remain}" ${ticket.soldOut ? 'disabled' : ''} ${formDataSnapshot.ticketTypeId === ticket.id && !ticket.soldOut ? 'selected' : ''}>
+              ${escapeHtml(ticket.name)} · ${money.format(ticket.price)}${ticket.soldOut ? '（已售罄）' : ` · 余 ${ticket.remain}`}
+            </option>
+          `).join('')}
+        </select>
+      </label>
+      <label>
+        购票人
+        <input name="buyerName" required placeholder="姓名" value="${escapeHtml(formDataSnapshot.buyerName || '')}" />
+      </label>
+      <label>
+        联系电话
+        <input name="buyerPhone" required placeholder="手机号" value="${escapeHtml(formDataSnapshot.buyerPhone || '')}" />
+      </label>
+      <label>
+        数量
+        <input name="quantity" id="sellQuantity" type="number" min="1" step="1" value="${formDataSnapshot.quantity || 1}" required ${!hasAvailable ? 'disabled' : ''} />
+        <span class="field-hint" id="quantityHint"></span>
+      </label>
+      <label>
+        渠道
+        <select name="channel">
+          ${['现场', '小程序', '合作方', '电话预留'].map(ch => `<option ${formDataSnapshot.channel === ch ? 'selected' : ''}>${ch}</option>`).join('')}
+        </select>
+      </label>
+      ${state.sellDialog.errorMessage ? `<div class="error-banner" role="alert">${escapeHtml(state.sellDialog.errorMessage)}</div>` : ''}
+      <div class="refresh-hint">
+        <span>余票实时更新中</span>
+        <span class="refresh-dot" aria-hidden="true"></span>
+      </div>
+    </div>
+  `;
+
+  const ticketSelect = document.getElementById('sellTicketType');
+  const quantityInput = document.getElementById('sellQuantity');
+  const quantityHint = document.getElementById('quantityHint');
+
+  function updateQuantityLimit() {
+    if (!ticketSelect || !ticketSelect.options) return;
+    const selectedOption = ticketSelect.options[ticketSelect.selectedIndex];
+    const remain = Number(selectedOption?.dataset.remain || 0);
+    if (!quantityInput) return;
+    if (remain <= 0) {
+      quantityInput.disabled = true;
+      quantityInput.value = '';
+      if (quantityHint) {
+        quantityHint.textContent = '请选择有余票的票种';
+        quantityHint.classList.add('error');
+      }
+      return;
+    }
+    quantityInput.disabled = false;
+    quantityInput.max = remain;
+    if (Number(quantityInput.value) > remain) {
+      quantityInput.value = remain;
+    }
+    if (!quantityInput.value) {
+      quantityInput.value = 1;
+    }
+    if (quantityHint) {
+      quantityHint.textContent = `最多可购 ${remain} 张`;
+      quantityHint.classList.remove('error');
+    }
+  }
+
+  if (ticketSelect) {
+    if (!hasAvailable) {
+      const firstAvailableIdx = Array.from(ticketSelect.options).findIndex(o => Number(o.dataset.remain) > 0);
+      if (firstAvailableIdx >= 0) ticketSelect.selectedIndex = firstAvailableIdx;
+    } else if (!formDataSnapshot.ticketTypeId || !ticketSelect.querySelector(`option[value="${formDataSnapshot.ticketTypeId}"]:not([disabled])`)) {
+      const firstAvailableIdx = Array.from(ticketSelect.options).findIndex(o => Number(o.dataset.remain) > 0);
+      if (firstAvailableIdx >= 0) ticketSelect.selectedIndex = firstAvailableIdx;
+    }
+    updateQuantityLimit();
+    ticketSelect.addEventListener('change', updateQuantityLimit);
+    quantityInput.addEventListener('input', () => {
+      const max = Number(quantityInput.max || 999999);
+      const val = Number(quantityInput.value || 0);
+      if (val > max) {
+        quantityInput.value = max;
+      }
+      if (val < 1 && val !== 0) {
+        quantityInput.value = 1;
+      }
+    });
+  }
+
+  elements.dialogSubmit.disabled = !hasAvailable;
 }
 
 elements.refreshBtn.addEventListener('click', loadDashboard);
@@ -367,6 +659,8 @@ elements.performanceList.addEventListener('click', handleListClick);
 elements.orderList.addEventListener('click', handleListClick);
 elements.actionForm.addEventListener('submit', handleDialogSubmit);
 
-loadDashboard().catch(error => {
+loadDashboard()
+  .then(() => startGlobalPolling())
+  .catch(error => {
   elements.performanceList.innerHTML = `<div class="empty">${escapeHtml(error.message)}</div>`;
 });
